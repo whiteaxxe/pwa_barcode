@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#198754" />
+  <link rel="manifest" href="./manifest.json" />
+  <title>Scanner Prodotti Offline</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 520px; margin: 0 auto; padding: 16px; background: #f8f9fa; color: #212529; }
+    h2 { text-align: center; margin-bottom: 4px; }
+    .badge-offline { display: block; text-align: center; font-size: 0.85rem; color: #198754; font-weight: 600; margin-bottom: 12px; }
+    #video-box { position: relative; width: 100%; border-radius: 12px; overflow: hidden; background: #000; display: none; margin-bottom: 12px; }
+    video { width: 100%; display: block; }
+    #cooldown-banner {
+      display: none; position: absolute; inset: 0; background: rgba(25, 135, 84, 0.88);
+      color: #fff; font-weight: bold; font-size: 1.2rem; align-items: center; justify-content: center;
+    }
+    .btn { width: 100%; padding: 14px; border: none; border-radius: 10px; font-size: 1rem; font-weight: 600; cursor: pointer; margin-bottom: 10px; }
+    .btn-start { background: #198754; color: #fff; }
+    .btn-stop { background: #dc3545; color: #fff; display: none; }
+    .actions { display: flex; gap: 10px; margin-top: 12px; }
+    .btn-csv { background: #0d6efd; color: #fff; }
+    .btn-clear { background: #e9ecef; color: #495057; }
+    .item-card {
+      background: #fff; border-radius: 10px; padding: 12px; margin-bottom: 8px;
+      display: flex; justify-content: space-between; align-items: center;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.08);
+    }
+    .item-info { display: flex; flex-direction: column; }
+    .item-code { font-weight: 700; font-size: 1.05rem; letter-spacing: 0.5px; }
+    .item-date { font-size: 0.8rem; color: #6c757d; }
+    .qty-box { display: flex; align-items: center; gap: 8px; }
+    .qty-btn {
+      width: 36px; height: 36px; border-radius: 8px; border: 1px solid #ced4da;
+      background: #f1f3f5; font-size: 1.2rem; font-weight: bold; cursor: pointer;
+    }
+    .qty-val { min-width: 24px; text-align: center; font-weight: 700; font-size: 1.1rem; }
+  </style>
+</head>
+<body>
+
+  <h2>Scanner Prodotti</h2>
+  <span id="stato-cache" class="badge-offline">⏳ Preparazione modalità offline...</span>
+
+  <div id="video-box">
+    <video id="video" playsinline></video>
+    <div id="cooldown-banner">✅ Scansionato! Attendi 2s...</div>
+  </div>
+
+  <button id="btn-start" class="btn btn-start">📷 Avvia Fotocamera</button>
+  <button id="btn-stop" class="btn btn-stop">⏹ Ferma Fotocamera</button>
+
+  <div id="lista-prodotti"></div>
+
+  <div class="actions">
+    <button id="btn-send" class="btn" style="background: #198754; color: #fff; flex: 2;">📤 Invia al Server</button>
+    <button id="btn-csv" class="btn btn-csv" style="flex: 1;">📥 CSV</button>
+    <button id="btn-clear" class="btn btn-clear" style="flex: 1;">🗑 Svuota</button>
+  </div>
+  <div style="text-align: center; margin-top: 8px;">
+    <button id="btn-ip" style="background: none; border: none; color: #6c757d; font-size: 0.85rem; text-decoration: underline; cursor: pointer;">
+      ⚙️ Server: <span id="label-ip">ricerca automatica</span>
+    </button>
+  </div>
+
+  <script>
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("./sw.js")
+        .then(() => {
+          document.getElementById("stato-cache").textContent = "✅ Pronto per l'uso offline (Modalità Aereo OK)";
+        })
+        .catch((err) => {
+          document.getElementById("stato-cache").textContent = "⚠️ Cache offline non attiva: " + err;
+        });
+    }
+
+    const COOLDOWN_MS = 2000;
+    let inPausaScansione = false;
+    let stream = null;
+    let detector = null;
+    let rafId = null;
+
+    let scansioni = JSON.parse(localStorage.getItem("scansioni_dispensa") || "[]");
+
+    const video = document.getElementById("video");
+    const videoBox = document.getElementById("video-box");
+    const cooldownBanner = document.getElementById("cooldown-banner");
+    const btnStart = document.getElementById("btn-start");
+    const btnStop = document.getElementById("btn-stop");
+    const listaDiv = document.getElementById("lista-prodotti");
+
+    function salvaERenderizza() {
+      localStorage.setItem("scansioni_dispensa", JSON.stringify(scansioni));
+      listaDiv.innerHTML = "";
+
+      scansioni.forEach((item, index) => {
+        const card = document.createElement("div");
+        card.className = "item-card";
+        card.innerHTML = `
+          <div class="item-info">
+            <span class="item-code">${item.codice}</span>
+            <span class="item-date">${item.dataOra}</span>
+          </div>
+          <div class="qty-box">
+            <button class="qty-btn" onclick="cambiaQuantita(${index}, -1)">−</button>
+            <span class="qty-val">${item.quantita}</span>
+            <button class="qty-btn" onclick="cambiaQuantita(${index}, 1)">+</button>
+          </div>
+        `;
+        listaDiv.appendChild(card);
+      });
+    }
+
+    window.cambiaQuantita = function(index, delta) {
+      scansioni[index].quantita += delta;
+      if (scansioni[index].quantita <= 0) {
+        scansioni.splice(index, 1);
+      }
+      salvaERenderizza();
+    };
+
+    function formattaDataOra(date) {
+      const gg = String(date.getDate()).padStart(2, "0");
+      const mm = String(date.getMonth() + 1).padStart(2, "0");
+      const aaaa = date.getFullYear();
+      const hh = String(date.getHours()).padStart(2, "0");
+      const min = String(date.getMinutes()).padStart(2, "0");
+      const ss = String(date.getSeconds()).padStart(2, "0");
+      return `${gg}/${mm}/${aaaa}, ${hh}:${min}:${ss}`;
+    }
+
+    function registraCodice(codice) {
+      const adessoStr = formattaDataOra(new Date());
+      const esistente = scansioni.find(s => s.codice === codice);
+      if (esistente) {
+        esistente.quantita += 1;
+        esistente.dataOra = adessoStr;
+      } else {
+        scansioni.unshift({ codice, dataOra: adessoStr, quantita: 1 });
+      }
+      if (navigator.vibrate) navigator.vibrate(120);
+      salvaERenderizza();
+    }
+
+    async function loopScansione() {
+      if (!stream) return;
+
+      if (!inPausaScansione && video.readyState === video.HAVE_ENOUGH_DATA) {
+        try {
+          const barcodes = await detector.detect(video);
+          if (barcodes.length > 0) {
+            const codice = barcodes[0].rawValue.trim();
+            if (codice) {
+              inPausaScansione = true;
+              cooldownBanner.style.display = "flex";
+              registraCodice(codice);
+
+              setTimeout(() => {
+                inPausaScansione = false;
+                cooldownBanner.style.display = "none";
+              }, COOLDOWN_MS);
+            }
+          }
+        } catch (err) {
+          console.error("Errore rilevamento:", err);
+        }
+      }
+      rafId = requestAnimationFrame(loopScansione);
+    }
+
+    btnStart.addEventListener("click", async () => {
+      if (!("BarcodeDetector" in window)) {
+        alert("Questo browser non supporta BarcodeDetector nativo (usa Chrome su Android).");
+        return;
+      }
+      detector = new BarcodeDetector({ formats: ["ean_13", "ean_8", "upc_a", "upc_e", "code_128"] });
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+      video.srcObject = stream;
+      await video.play();
+
+      videoBox.style.display = "block";
+      btnStart.style.display = "none";
+      btnStop.style.display = "block";
+      loopScansione();
+    });
+
+    btnStop.addEventListener("click", () => {
+      if (rafId) cancelAnimationFrame(rafId);
+      if (stream) {
+        stream.getTracks().forEach(t => t.stop());
+        stream = null;
+      }
+      videoBox.style.display = "none";
+      btnStop.style.display = "none";
+      btnStart.style.display = "block";
+    });
+
+    function generaTestoCsv() {
+      const righe = ["Codice;Data e Ora;Quantita"];
+      scansioni.forEach(s => {
+        righe.push(`${s.codice};${s.dataOra};${s.quantita}`);
+      });
+      return righe.join("\n");
+    }
+
+    document.getElementById("btn-csv").addEventListener("click", () => {
+      if (scansioni.length === 0) {
+        alert("Nessun prodotto scansionato.");
+        return;
+      }
+      const blob = new Blob([generaTestoCsv()], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "prodotti.csv";
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    document.getElementById("btn-clear").addEventListener("click", () => {
+      if (confirm("Vuoi svuotare l'elenco delle scansioni?")) {
+        scansioni = [];
+        salvaERenderizza();
+      }
+    });
+
+    const labelIp = document.getElementById("label-ip");
+    const btnSend = document.getElementById("btn-send");
+
+    function aggiornaLabelIp() {
+      const ipSalvato = localStorage.getItem("dispensa_server_ip");
+      labelIp.textContent = ipSalvato || "auto / non impostato";
+    }
+    aggiornaLabelIp();
+
+    function verificaHost(hostPort, timeoutMs = 800) {
+      return new Promise((resolve) => {
+        const img = new Image();
+        const timer = setTimeout(() => {
+          img.src = "";
+          resolve(null);
+        }, timeoutMs);
+
+        img.onload = () => {
+          clearTimeout(timer);
+          resolve(hostPort);
+        };
+        img.onerror = () => {
+          clearTimeout(timer);
+          resolve(null);
+        };
+        img.src = `http://${hostPort}/ping.gif?t=${Date.now()}`;
+      });
+    }
+
+    async function cercaServerAutomatico(porta = 8080) {
+      const candidati = ["localhost:" + porta];
+      for (const subnet of ["192.168.1", "192.168.0"]) {
+        for (let i = 1; i <= 254; i++) {
+          candidati.push(`${subnet}.${i}:${porta}`);
+        }
+      }
+
+      // Scansione veloce a blocchi con timeout ridotto
+      const BATCH_SIZE = 85;
+      for (let i = 0; i < candidati.length; i += BATCH_SIZE) {
+        const blocco = candidati.slice(i, i + BATCH_SIZE);
+        const risultati = await Promise.all(blocco.map(h => verificaHost(h, 800)));
+        const trovato = risultati.find(r => r !== null);
+        if (trovato) return trovato;
+      }
+      return null;
+    }
+
+    function chiediIpManuale(messaggioExtra = "") {
+      const attuale = localStorage.getItem("dispensa_server_ip") || "";
+      const testoPrompt =
+        (messaggioExtra ? messaggioExtra + "\n" : "") +
+        "Inserisci IP o Nome PC e porta (es. 192.168.1.50:8080 oppure NOME-PC:8080).\n" +
+        "Lascia vuoto e premi OK per azzerare e rifare la ricerca:";
+
+      const inserito = prompt(testoPrompt, attuale);
+
+      // Se l'utente preme "Annulla", non modifica nulla
+      if (inserito === null) {
+        return localStorage.getItem("dispensa_server_ip");
+      }
+
+      const pulito = inserito.trim().replace(/^https?:\/\//, "").replace(/\/$/, "");
+
+      // Se l'utente ha svuotato il campo e premuto OK, cancella l'IP memorizzato
+      if (!pulito) {
+        localStorage.removeItem("dispensa_server_ip");
+        aggiornaLabelIp();
+        return null;
+      }
+
+      localStorage.setItem("dispensa_server_ip", pulito);
+      aggiornaLabelIp();
+      return pulito;
+    }
+
+    document.getElementById("btn-ip").addEventListener("click", () => {
+      chiediIpManuale();
+    });
+
+    btnSend.addEventListener("click", async () => {
+      if (scansioni.length === 0) {
+        alert("Nessun prodotto scansionato da inviare.");
+        return;
+      }
+
+      let ip = localStorage.getItem("dispensa_server_ip");
+
+      if (!ip) {
+        btnSend.disabled = true;
+        btnSend.textContent = "🔍 Cerco server in rete...";
+        ip = await cercaServerAutomatico(8080);
+        btnSend.disabled = false;
+        btnSend.textContent = "📤 Invia al Server";
+
+        if (ip) {
+          localStorage.setItem("dispensa_server_ip", ip);
+          aggiornaLabelIp();
+        } else {
+          ip = chiediIpManuale("Server non trovato in automatico.");
+          if (!ip) return;
+        }
+      }
+
+      const form = document.createElement("form");
+      form.method = "POST";
+      form.action = `http://${ip}/upload-text`;
+      form.target = "_blank";
+
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = "csv_data";
+      input.value = generaTestoCsv();
+
+      form.appendChild(input);
+      document.body.appendChild(form);
+      form.submit();
+      document.body.removeChild(form);
+
+      if (confirm(`Dati inviati a ${ip}! Vuoi svuotare la lista sul telefono?`)) {
+        scansioni = [];
+        salvaERenderizza();
+      }
+    });
+
+    salvaERenderizza();
+
+  </script>
+</body>
+</html>
